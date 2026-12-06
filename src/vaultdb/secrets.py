@@ -27,9 +27,10 @@ def _text(value, limit):
 
 def _name(value, limit=63):
     text = _text(value, limit)
-    if not text[0].islower() or text[0] not in "abcdefghijklmnopqrstuvwxyz0123456789":
+    allowed = "abcdefghijklmnopqrstuvwxyz0123456789"
+    if text[0] not in allowed or text[-1] not in allowed:
         _fail()
-    if any(char not in "abcdefghijklmnopqrstuvwxyz0123456789-" for char in text):
+    if any(char not in allowed + "-" for char in text):
         _fail()
     return text
 
@@ -59,8 +60,13 @@ def _template(value, role_name):
     for char in text:
         if char not in "abcdefghijklmnopqrstuvwxyz0123456789_{}":
             _fail()
+    leftover = text.replace("{{role}}", "").replace("{{seq}}", "")
+    if "{{" in leftover or "}}" in leftover:
+        _fail()
     sample = text.replace("{{role}}", role_name).replace("{{seq}}", "999999")
     if not 8 <= len(sample) <= 32:
+        _fail()
+    if any(char not in "abcdefghijklmnopqrstuvwxyz0123456789_" for char in sample):
         _fail()
     return text
 
@@ -69,7 +75,7 @@ def _statements(raw):
     out = []
     for item in _items(raw, 1, MAX_STATEMENTS):
         text = _text(item, 256)
-        if "{{password}}" not in text:
+        if "{{name}}" not in text or "{{password}}" not in text:
             _fail()
         leftover = text.replace("{{name}}", "").replace("{{password}}", "")
         if "{{" in leftover or "}}" in leftover:
@@ -83,7 +89,7 @@ def _role(raw):
     name = _name(raw["name"])
     db_name = _name(raw["db_name"])
     default_ttl = _int(raw["default_ttl"], 1, 3600)
-    max_ttl = _int(raw["max_ttl"], 60, MAX_TTL + 1)
+    max_ttl = _int(raw["max_ttl"], 60, MAX_TTL)
     if default_ttl > max_ttl:
         _fail()
     return {
@@ -128,13 +134,19 @@ def _store(store):
     return store
 
 
-def _active_count(store, role):
-    return sum(1 for lease in store["leases"].values() if lease["role"] == role and lease["state"] == "active")
+def _active_count(store, role, now):
+    return sum(
+        1
+        for lease in store["leases"].values()
+        if lease["role"] == role and lease["state"] == "active" and now < lease["expire_at"]
+    )
 
 
 def _username(role, seq):
     name = role["username_template"].replace("{{role}}", role["name"]).replace("{{seq}}", f"{seq:06d}")
     if not 8 <= len(name) <= 32:
+        _fail()
+    if any(char not in "abcdefghijklmnopqrstuvwxyz0123456789_" for char in name):
         _fail()
     return name
 
@@ -150,7 +162,7 @@ def create_lease(role, store, now):
     _store(store)
     if not isinstance(now, int) or isinstance(now, bool) or now < 0:
         _fail()
-    if _active_count(store, role["name"]) > MAX_ACTIVE:
+    if _active_count(store, role["name"], now) >= MAX_ACTIVE:
         _fail()
     seq = store["next"]
     if seq > 999999:
@@ -162,9 +174,9 @@ def create_lease(role, store, now):
         "username": _username(role, seq),
         "password": _password(role, seq),
         "issued_at": now,
-        "expire_at": now + role["max_ttl"],
+        "expire_at": now + role["default_ttl"],
         "max_expire_at": now + role["max_ttl"],
-        "ttl": role["max_ttl"],
+        "ttl": role["default_ttl"],
         "renewals": 0,
         "renewed_at": -1,
         "renew_increment": 0,
@@ -188,11 +200,11 @@ def lookup_lease(store, lease_id, now):
     if not isinstance(now, int) or isinstance(now, bool) or now < 0:
         _fail()
     result = copy.deepcopy(lease)
-    if result["state"] != "revoked" and now > result["expire_at"]:
+    if result["state"] != "revoked" and now >= result["expire_at"]:
         result["state"] = "expired"
     return {
         "state": result["state"],
-        "ttl": max(0, result["expire_at"] - now),
+        "ttl": max(0, result["expire_at"] - now) if result["state"] == "active" else 0,
         "lease": result,
         "store": store,
         "stages": list(STAGES[:3]),
@@ -206,11 +218,19 @@ def renew_lease(store, lease_id, now, increment):
     _int(increment, 1, MAX_INCREMENT)
     if lease["state"] != "active":
         _fail()
-    if now < lease["issued_at"] or now > lease["expire_at"] or now >= lease["max_expire_at"]:
+    if now >= lease["expire_at"] or now >= lease["max_expire_at"]:
         _fail()
-    expire = now + increment
-    if expire <= now:
+    if not lease["issued_at"] <= now:
         _fail()
+    if lease["renewed_at"] == now and lease["renew_increment"] == increment:
+        return {
+            "state": "renewed",
+            "stage": "renew",
+            "stages": list(STAGES[:4]),
+            "lease": copy.deepcopy(lease),
+            "store": store,
+        }
+    expire = min(now + increment, lease["max_expire_at"])
     new_store = {"next": store["next"], "leases": copy.deepcopy(store["leases"])}
     target = new_store["leases"][lease_id]
     target["renewals"] = lease["renewals"] + 1
@@ -226,7 +246,13 @@ def revoke_lease(store, lease_id, now):
     lease = _find(store, lease_id)
     _int(now, 0, 10 ** 9)
     if lease["state"] == "revoked":
-        _fail()
+        return {
+            "state": "already_revoked",
+            "stage": "revoke",
+            "stages": list(STAGES),
+            "lease": copy.deepcopy(lease),
+            "store": store,
+        }
     new_store = {"next": store["next"], "leases": copy.deepcopy(store["leases"])}
     target = new_store["leases"][lease_id]
     target["state"] = "revoked"
@@ -278,7 +304,7 @@ def run_lifecycle(document, steps):
             return _rejected("parse", "malformed_step", initial)
         op = step["op"]
         stage = {"create": "issue", "renew": "renew", "revoke": "revoke"}.get(op, STAGES[reached])
-        if False:
+        if revoked:
             return _rejected("revoke", "lease_closed", initial)
         try:
             if op == "create":
@@ -290,7 +316,8 @@ def run_lifecycle(document, steps):
             elif op == "revoke":
                 result = revoke_lease(store, step.get("lease"), step.get("now"))
                 reached = 4
-                revoked = True
+                if result["state"] == "revoked":
+                    revoked = True
             elif op == "lookup":
                 result = lookup_lease(store, step.get("lease"), step.get("now"))
             else:
